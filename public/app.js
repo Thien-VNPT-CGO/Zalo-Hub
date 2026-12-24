@@ -107,9 +107,9 @@ function connect() {
     renderChatParts();
   });
   events.addEventListener('status', (e) => {
-    const { id, status } = JSON.parse(e.data);
+    const { id, status, error } = JSON.parse(e.data);
     const m = state.messages.find((x) => x.id === id);
-    if (m) { m.status = status; renderMessages(); }
+    if (m) { Object.assign(m, { status, error }); renderMessages(); }
   });
   events.addEventListener('refresh', () => refresh());
   events.addEventListener('zalo', (e) => {
@@ -449,7 +449,7 @@ function renderMessages() {
     const divider = d === day ? '' : `<div class="day">${(day = d)}</div>`;
     const sender = state.data.users.find((u) => u.id === m.userId);
     return `${divider}<div class="msg ${m.dir} ${shown.size && !shown.has(m.id) ? 'new' : ''}" data-id="${m.id}">
-      <p>${esc(m.text)}</p><small>${clock(m.at)}${m.dir === 'out' ? ` · ${esc(sender?.name || 'Từ điện thoại')} · ${label[m.status]}` : ''}</small></div>`;
+      <p>${esc(m.text)}</p><small>${clock(m.at)}${m.dir === 'out' ? ` · ${esc(sender?.name || 'Từ điện thoại')} · ${label[m.status]}${m.status === 'failed' && m.error ? `: ${esc(m.error)}` : ''}` : ''}</small></div>`;
   }).join('');
   el.scrollTop = el.scrollHeight;
 }

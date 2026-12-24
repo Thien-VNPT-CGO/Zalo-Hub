@@ -209,6 +209,31 @@ test('điện thoại: nhận tin không trùng, giao tin gửi đúng một l�
   assert.equal((await call('/api/phone/outbox', { key })).status, 401);
 });
 
+test('điện thoại: trùng tên không bị gộp, giữ giờ nhận, báo lý do lỗi và nhận xác nhận muộn', async (t) => {
+  const { app, call, login } = await start({ seeded: true });
+  t.after(app.close);
+  const admin = await login('admin');
+  const { key } = (await call('/api/admin/accounts/a1/phone', { method: 'POST', cookie: admin, body: {} })).data;
+  const inbound = (body) => call('/api/phone/inbound', { method: 'POST', key, body: { name: 'Lan', ...body } });
+  await inbound({ text: 'cũ', messageId: '1' });
+  const earlier = Date.now() - 600000;
+  await inbound({ text: 'của Lan A', messageId: '2', thread: 'a', time: earlier });
+  await inbound({ text: 'của Lan B', messageId: '3', thread: 'b' });
+  const chats = app.store.db.conversations.filter((c) => c.name === 'Lan');
+  assert.deepEqual(chats.map((c) => c.externalId), ['tbid:a', 'tbid:b']);
+  assert.equal(app.store.db.messages.find((m) => m.externalId === '2').at, earlier);
+
+  await call(`/api/conversations/${chats[1].id}/messages`, { method: 'POST', cookie: admin, body: { text: 'chào' } });
+  const [out] = (await call('/api/phone/outbox', { key })).data.messages;
+  assert.equal(out.key, 'tbid:b');
+  const ack = (body) => call('/api/phone/ack', { method: 'POST', key, body: { id: out.id, ...body } });
+  const message = () => app.store.db.messages.find((m) => m.id === out.id);
+  await ack({ ok: false, reason: 'Hết nút trả lời' });
+  assert.deepEqual([message().status, message().error], ['failed', 'Hết nút trả lời']);
+  assert.equal((await ack({ ok: true })).status, 200);
+  assert.equal(message().status, 'sent');
+});
+
 test('không đọc được file ngoài thư mục public', async (t) => {
   const { app, base } = await start();
   t.after(app.close);

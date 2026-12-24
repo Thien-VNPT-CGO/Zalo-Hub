@@ -64,4 +64,4 @@ App trong thư mục `android/` đọc thông báo Zalo trên điện thoại v�
 3. Quản trị → Tài khoản Zalo → **Nối điện thoại**, chép địa chỉ và khóa vào app.
 4. Trong app: lưu, cho phép đọc thông báo, tắt tiết kiệm pin cho app.
 
-Giới hạn: chỉ tin chữ, không có lịch sử cũ; khách được nhận theo tên hiển thị (hai khách trùng tên sẽ bị gộp); khi điện thoại đang mở đúng khung chat thì không có thông báo; chỉ trả lời được khách đã nhắn kể từ khi app chạy.
+Giới hạn: chỉ tin chữ, không có lịch sử cũ; khách trùng tên chỉ tách được khi Zalo gắn mã hội thoại vào thông báo; khi điện thoại đang mở đúng khung chat thì không có thông báo; chỉ trả lời được khách đã nhắn kể từ khi app chạy.

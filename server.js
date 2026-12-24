@@ -56,8 +56,8 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
     }
   }
 
-  function receive(account, data) {
-    const result = core.addIncoming(db, account, data);
+  function receive(account, data, at) {
+    const result = core.addIncoming(db, account, data, at);
     if (!result.duplicate) {
       store.save();
       broadcast('message', { conversation: result.conv, message: result.message }, account.id);
@@ -260,18 +260,30 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
     broadcast('status', { id: message.id, convId: conv.id, status: message.status }, conv.accountId);
   }
 
-  function finish(message, conv, status) {
+  function finish(message, conv, status, error) {
     message.status = status;
+    message.error = error;
     store.save();
-    broadcast('status', { id: message.id, convId: conv.id, status }, conv.accountId);
+    broadcast('status', { id: message.id, convId: conv.id, status, error }, conv.accountId);
   }
 
   /* ----- App trên điện thoại (xác thực bằng khóa của tài khoản) ----- */
   route('POST', '/api/phone/inbound', 'phone', ({ account, body }) => {
     const name = str(body.name, 80);
-    const data = { externalId: `tb:${name}`, name, text: str(body.text, 4000), messageId: str(body.messageId, 80) };
+    // Ưu tiên mã hội thoại của Android để hai khách trùng tên không bị gộp.
+    const thread = str(body.thread, 120);
+    const externalId = thread ? `tbid:${thread}` : `tb:${name}`;
+    const data = { externalId, name, text: str(body.text, 4000), messageId: str(body.messageId, 80) };
     if (!name || !data.text) throw fail(400, 'Thiếu tên hoặc nội dung');
-    return { duplicate: receive(account, data).duplicate };
+    const mine = db.conversations.filter((c) => c.accountId === account.id);
+    if (thread && !mine.some((c) => c.externalId === externalId)) {
+      const old = mine.find((c) => c.externalId === `tb:${name}`);
+      if (old) old.externalId = externalId; // hội thoại tạo trước khi có mã: giữ lịch sử
+    }
+    // Tin chờ trên điện thoại lúc mất mạng giữ đúng giờ nhận (tối đa lùi 24 giờ).
+    const now = Date.now();
+    const at = Number(body.time) > now - 86400000 ? Math.min(Number(body.time), now) : now;
+    return { duplicate: receive(account, data, at).duplicate };
   });
 
   route('GET', '/api/phone/outbox', 'phone', ({ account }) => ({
@@ -280,15 +292,17 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
       const conv = db.conversations.find((c) => c.id === m.convId && c.accountId === account.id);
       if (!conv) return [];
       m.claimed = true; // mỗi tin chỉ giao một lần để không gửi trùng cho khách
-      return [{ id: m.id, name: conv.name, text: m.text }];
+      return [{ id: m.id, key: conv.externalId, name: conv.name, text: m.text }];
     }),
   }));
 
   route('POST', '/api/phone/ack', 'phone', ({ account, body }) => {
     const message = find(db.messages, body.id, 'tin nhắn');
     const conv = db.conversations.find((c) => c.id === message.convId && c.accountId === account.id);
-    if (!conv || message.status !== 'queued') throw fail(404, 'Không có tin đang chờ gửi');
-    finish(message, conv, body.ok === true ? 'sent' : 'failed');
+    // Xác nhận đến muộn (mất mạng) vẫn được nhận, để nhân viên không gửi lại lần nữa.
+    if (!conv || !message.claimed || !['queued', 'failed'].includes(message.status)) throw fail(404, 'Không có tin đang chờ gửi');
+    if (body.ok === true) finish(message, conv, 'sent');
+    else finish(message, conv, 'failed', str(body.reason, 200));
     return {};
   });
 
@@ -553,7 +567,7 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
       for (const m of db.messages) {
         if (m.status !== 'queued' || Date.now() - m.at < 90000) continue;
         const conv = db.conversations.find((c) => c.id === m.convId);
-        if (conv) finish(m, conv, 'failed');
+        if (conv) finish(m, conv, 'failed', 'Điện thoại chưa xác nhận. Kiểm tra trên Zalo trước khi gửi lại.');
       }
       for (const [accountId] of phoneSeen) {
         if (phoneOnline(accountId)) continue;

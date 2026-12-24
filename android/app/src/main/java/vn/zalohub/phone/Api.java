@@ -15,6 +15,14 @@ import java.nio.charset.StandardCharsets;
 
 /** Gọi máy chủ ZaloHub. Chỉ gọi từ luồng nền. */
 final class Api {
+    static final class HttpError extends IOException {
+        final int code;
+        HttpError(int code) {
+            super("máy chủ trả mã " + code);
+            this.code = code;
+        }
+    }
+
     static JSONObject call(Context context, String method, String path, JSONObject body) throws Exception {
         SharedPreferences prefs = context.getSharedPreferences("zalohub", Context.MODE_PRIVATE);
         String server = prefs.getString("server", "");
@@ -33,7 +41,7 @@ final class Api {
                 }
             }
             int code = http.getResponseCode();
-            if (code >= 300) throw new IOException("máy chủ trả mã " + code);
+            if (code >= 300) throw new HttpError(code);
             try (InputStream in = http.getInputStream()) {
                 ByteArrayOutputStream bytes = new ByteArrayOutputStream();
                 byte[] buffer = new byte[4096];
