@@ -12,3 +12,7 @@ node_modules/
 
 # Khung trang dò từ Zalo Web
 zalo-khung-trang.txt
+
+# Android
+android/.gradle/
+android/**/build/

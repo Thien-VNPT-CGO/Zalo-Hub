@@ -54,3 +54,14 @@ $env:HOST="0.0.0.0"; $env:TLS_CERT="cert.pem"; $env:TLS_KEY="key.pem"; npm start
 ```
 
 Máy nhân viên phải cài chứng chỉ gốc của mkcert (xem thư mục `mkcert -CAROOT`). Cho phép cổng 3000 trong Windows Firewall khi được hỏi. Không mở thẳng ra Internet.
+
+## Nối qua điện thoại Android (không đăng nhập Zalo thêm lần nào)
+
+App trong thư mục `android/` đọc thông báo Zalo trên điện thoại và trả lời bằng nút "Trả lời" của thông báo, nên không đá phiên Zalo Web của phần mềm khác.
+
+1. Lấy APK: trên GitHub mở **Actions → Đóng gói APK → Run workflow**, tải file `zalohub-apk`, cài lên điện thoại.
+2. Chạy máy chủ cho điện thoại truy cập được (xem phần "Cho nhiều máy").
+3. Quản trị → Tài khoản Zalo → **Nối điện thoại**, chép địa chỉ và khóa vào app.
+4. Trong app: lưu, cho phép đọc thông báo, tắt tiết kiệm pin cho app.
+
+Giới hạn: chỉ tin chữ, không có lịch sử cũ; khách được nhận theo tên hiển thị (hai khách trùng tên sẽ bị gộp); khi điện thoại đang mở đúng khung chat thì không có thông báo; chỉ trả lời được khách đã nhắn kể từ khi app chạy.

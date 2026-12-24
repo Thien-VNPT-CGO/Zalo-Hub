@@ -442,7 +442,7 @@ function renderMessages() {
   const el = $('#messages');
   if (!el) return;
   const shown = new Set($$('.msg', el).map((m) => m.dataset.id));
-  const label = { sending: '🕓 đang gửi', sent: '✓ đã gửi', failed: '⚠️ gửi lỗi' };
+  const label = { queued: '🕓 chờ điện thoại gửi', sending: '🕓 đang gửi', sent: '✓ đã gửi', failed: '⚠️ gửi lỗi' };
   let day = '';
   el.innerHTML = state.messages.map((m) => {
     const d = new Date(m.at).toLocaleDateString('vi-VN');

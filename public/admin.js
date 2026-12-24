@@ -190,8 +190,27 @@ const Admin = (() => {
         <div>${a.connected
           ? `<button class="btn ghost" data-off="${a.id}">Ngắt kết nối</button>`
           : `<button class="btn primary" data-qr="${a.id}">📷 Kết nối bằng QR</button>`}
+        <button class="btn ghost" data-phone="${a.id}">📱 ${a.phone_linked ? 'Xem khóa điện thoại' : 'Nối điện thoại'}</button>
+        ${a.phone_linked ? `<button class="btn ghost" data-unphone="${a.id}">Gỡ điện thoại</button>` : ''}
         <button class="btn ghost danger" data-del="${a.id}">Xóa</button></div></div>`).join('') || '<p class="muted">Chưa có tài khoản. Bấm Thêm tài khoản rồi quét mã QR.</p>'}</div>`;
     $$('[data-qr]', el).forEach((b) => (b.onclick = () => scan(data.accounts.find((x) => x.id === b.dataset.qr))));
+    $$('[data-phone]', el).forEach((b) => (b.onclick = async () => {
+      try {
+        const { key } = await api(`/api/admin/accounts/${b.dataset.phone}/phone`, 'POST', {});
+        const modal = $('#modal');
+        modal.innerHTML = `<div class="card"><h2>Nối điện thoại</h2>
+          <p class="muted">Nhập hai ô này vào app ZaloHub trên điện thoại đang dùng số Zalo đó. Giữ kín khóa.</p>
+          <label>Địa chỉ máy chủ (dùng địa chỉ mà điện thoại truy cập được)<input readonly value="${esc(location.origin)}"></label>
+          <label>Khóa thiết bị<input readonly value="${esc(key)}" onfocus="this.select()"></label>
+          <div class="actions"><button type="button" class="btn primary" data-close>Đóng</button></div></div>`;
+        $('[data-close]', modal).onclick = () => modal.close();
+        modal.onclose = () => { modal.onclose = null; render(root).catch(oops); };
+        modal.showModal();
+      } catch (e) { oops(e); }
+    }));
+    $$('[data-unphone]', el).forEach((b) => (b.onclick = () => {
+      if (confirm('Gỡ điện thoại khỏi tài khoản này? Khóa cũ sẽ hết hiệu lực.')) act(`/api/admin/accounts/${b.dataset.unphone}/phone`, 'DELETE');
+    }));
     $$('[data-off]', el).forEach((b) => (b.onclick = () => {
       if (confirm('Ngắt kết nối? Muốn dùng lại phải quét mã QR mới.')) act(`/api/admin/accounts/${b.dataset.off}/connect`, 'DELETE');
     }));

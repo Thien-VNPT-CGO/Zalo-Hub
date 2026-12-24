@@ -1,0 +1,13 @@
+plugins { id 'com.android.application' version '8.5.2' }
+
+android {
+    namespace 'vn.zalohub.phone'
+    compileSdk 34
+    defaultConfig {
+        applicationId 'vn.zalohub.phone'
+        minSdk 24
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+    }
+}

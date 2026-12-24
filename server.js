@@ -18,6 +18,9 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
   const sessions = new Map(); // token -> { userId, expires }
   const clients = new Set(); // kết nối SSE
   const failures = new Map(); // chống dò mật khẩu
+  const phoneSeen = new Map(); // accountId -> lần cuối app trên điện thoại gọi đến
+  const phoneOnline = (id) => Date.now() - (phoneSeen.get(id) || 0) < 30000;
+  const isOnline = (id) => phoneOnline(id) || zalo.connected(id);
   // Máy chủ tắt giữa chừng thì không biết tin đã đi chưa: báo lỗi để nhân viên kiểm tra.
   for (const m of db.messages) if (m.status === 'sending' || m.status === 'queued') m.status = 'failed';
 
@@ -35,7 +38,7 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
   const locked = (user) => user.role !== 'admin' && !core.openRecord(db, user.id);
   const LOCKED = 'Bạn cần bấm Vào ca để dùng chức năng nhắn tin';
   const publicUser = ({ passHash, salt, ...u }) => u;
-  const publicAccount = ({ zaloId, ...a }) => ({ ...a, connected: zalo.connected(a.id) });
+  const publicAccount = ({ zaloId, phoneKey, ...a }) => ({ ...a, connected: isOnline(a.id), phone_linked: !!phoneKey });
 
   function userFromRequest(req) {
     const token = /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
@@ -75,7 +78,7 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
       if (result) broadcast('message', { conversation: result.conv, message: result.message }, accountId);
     },
     onState(accountId) {
-      broadcast('zalo', { accountId, connected: zalo.connected(accountId) }, accountId);
+      broadcast('zalo', { accountId, connected: isOnline(accountId) }, accountId);
     },
     // Một tài khoản trên web chỉ gắn với đúng một Zalo, tránh trộn khách của hai số.
     onIdentity(accountId, zaloId) {
@@ -225,18 +228,22 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
 
   route('GET', '/api/conversations/:id/messages', 'user', ({ user, params }) => {
     const conv = conversation(user, params[0]);
-    return { messages: db.messages.filter((m) => m.convId === conv.id).slice(-200), connected: zalo.connected(conv.accountId) };
+    return { messages: db.messages.filter((m) => m.convId === conv.id).slice(-200), connected: isOnline(conv.accountId) };
   });
 
   route('POST', '/api/conversations/:id/messages', 'user', ({ user, params, body }) => {
     const conv = conversation(user, params[0]);
     const text = str(body.text, 2000);
     if (!text) throw fail(400, 'Tin nhắn trống');
-    if (!zalo.connected(conv.accountId)) throw fail(409, 'Tài khoản Zalo này chưa kết nối, chưa gửi được');
-    const message = core.addOutgoing(db, conv, user, text, 'sending');
+    // Số đã nối điện thoại thì gửi qua điện thoại, còn lại gửi qua phiên QR.
+    const viaPhone = !!find(db.accounts, conv.accountId, 'tài khoản Zalo').phoneKey;
+    if (viaPhone ? !phoneOnline(conv.accountId) : !zalo.connected(conv.accountId)) {
+      throw fail(409, 'Tài khoản Zalo này chưa kết nối, chưa gửi được');
+    }
+    const message = core.addOutgoing(db, conv, user, text, viaPhone ? 'queued' : 'sending');
     store.save();
     broadcast('message', { conversation: conv, message }, conv.accountId);
-    deliver(conv, message);
+    if (!viaPhone) deliver(conv, message);
     return { message };
   });
 
@@ -252,6 +259,38 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
     store.save();
     broadcast('status', { id: message.id, convId: conv.id, status: message.status }, conv.accountId);
   }
+
+  function finish(message, conv, status) {
+    message.status = status;
+    store.save();
+    broadcast('status', { id: message.id, convId: conv.id, status }, conv.accountId);
+  }
+
+  /* ----- App trên điện thoại (xác thực bằng khóa của tài khoản) ----- */
+  route('POST', '/api/phone/inbound', 'phone', ({ account, body }) => {
+    const name = str(body.name, 80);
+    const data = { externalId: `tb:${name}`, name, text: str(body.text, 4000), messageId: str(body.messageId, 80) };
+    if (!name || !data.text) throw fail(400, 'Thiếu tên hoặc nội dung');
+    return { duplicate: receive(account, data).duplicate };
+  });
+
+  route('GET', '/api/phone/outbox', 'phone', ({ account }) => ({
+    messages: db.messages.flatMap((m) => {
+      if (m.status !== 'queued' || m.claimed) return [];
+      const conv = db.conversations.find((c) => c.id === m.convId && c.accountId === account.id);
+      if (!conv) return [];
+      m.claimed = true; // mỗi tin chỉ giao một lần để không gửi trùng cho khách
+      return [{ id: m.id, name: conv.name, text: m.text }];
+    }),
+  }));
+
+  route('POST', '/api/phone/ack', 'phone', ({ account, body }) => {
+    const message = find(db.messages, body.id, 'tin nhắn');
+    const conv = db.conversations.find((c) => c.id === message.convId && c.accountId === account.id);
+    if (!conv || message.status !== 'queued') throw fail(404, 'Không có tin đang chờ gửi');
+    finish(message, conv, body.ok === true ? 'sent' : 'failed');
+    return {};
+  });
 
   route('PATCH', '/api/conversations/:id', 'user', ({ user, params, body }) => {
     const conv = conversation(user, params[0]);
@@ -354,6 +393,21 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
   });
 
   const accountOf = (id) => find(db.accounts, id, 'tài khoản Zalo');
+  route('POST', '/api/admin/accounts/:id/phone', 'admin', ({ params }) => {
+    const account = accountOf(params[0]);
+    zalo.disconnect(account.id); // hai đường cùng chạy sẽ nhận trùng và đá phiên web khác
+    account.phoneKey ||= core.uid() + core.uid() + core.uid();
+    store.save();
+    return { key: account.phoneKey };
+  });
+  route('DELETE', '/api/admin/accounts/:id/phone', 'admin', ({ params }) => {
+    const account = accountOf(params[0]);
+    delete account.phoneKey;
+    phoneSeen.delete(account.id);
+    store.save();
+    broadcast('refresh', {});
+    return {};
+  });
   route('POST', '/api/admin/accounts/:id/connect', 'admin', ({ params }) => {
     zalo.connect(accountOf(params[0]).id);
     return zalo.status(params[0]);
@@ -455,7 +509,14 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
         const r = routes.find((x) => x.method === req.method && (match = x.regex.exec(pathname)));
         if (!r) throw fail(404, 'Không có đường dẫn này');
         const ctx = { req, res, params: match.slice(1), query: searchParams };
-        if (r.access !== 'public') {
+        if (r.access === 'phone') {
+          const key = req.headers['x-device-key'];
+          ctx.account = key && db.accounts.find((a) => a.phoneKey === key);
+          if (!ctx.account) throw fail(401, 'Khóa thiết bị không đúng');
+          const wasOnline = phoneOnline(ctx.account.id);
+          phoneSeen.set(ctx.account.id, Date.now());
+          if (!wasOnline) broadcast('zalo', { accountId: ctx.account.id, connected: true }, ctx.account.id);
+        } else if (r.access !== 'public') {
           const auth = userFromRequest(req);
           if (!auth) throw fail(401, 'Chưa đăng nhập');
           if (r.access === 'admin' && auth.user.role !== 'admin') throw fail(403, 'Chỉ quản trị viên được dùng');
@@ -487,6 +548,19 @@ function createApp({ file = null, tls = null, Zalo } = {}) {
   const server = tls ? https.createServer(tls, listener) : http.createServer(listener);
 
   const timers = [
+    // Tin giao cho điện thoại mà không được xác nhận thì báo lỗi; điện thoại im lặng thì báo mất kết nối.
+    setInterval(() => {
+      for (const m of db.messages) {
+        if (m.status !== 'queued' || Date.now() - m.at < 90000) continue;
+        const conv = db.conversations.find((c) => c.id === m.convId);
+        if (conv) finish(m, conv, 'failed');
+      }
+      for (const [accountId] of phoneSeen) {
+        if (phoneOnline(accountId)) continue;
+        phoneSeen.delete(accountId);
+        broadcast('zalo', { accountId, connected: isOnline(accountId) }, accountId);
+      }
+    }, 10000),
     setInterval(() => { for (const c of clients) c.res.write(': ping\n\n'); }, 25000),
     setInterval(() => {
       try { store.flush(); core.backup(file); } catch (e) { console.error('Không sao lưu được dữ liệu:', e); }

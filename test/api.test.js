@@ -51,10 +51,11 @@ async function start({ seeded = false, Zalo = fakeZalo().Zalo } = {}) {
   if (seeded) fixtures(app.store.db);
   await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${app.server.address().port}`;
-  const call = async (path, { method = 'GET', body, cookie } = {}) => {
+  const call = async (path, { method = 'GET', body, cookie, key } = {}) => {
     const headers = {};
     if (body) headers['Content-Type'] = 'application/json';
     if (cookie) headers.Cookie = cookie;
+    if (key) headers['X-Device-Key'] = key;
     const res = await fetch(base + path, { method, headers, body: body && JSON.stringify(body) });
     return { status: res.status, data: await res.json(), cookie: res.headers.get('set-cookie')?.split(';')[0] };
   };
@@ -184,6 +185,28 @@ test('quét QR, nhận tin, gửi tin và ghi tin trả lời từ điện tho�
   assert.equal((await link(admin, 'a2')).error, 'Zalo này đã được thêm ở tài khoản khác.');
   await call('/api/admin/accounts/a1/connect', { method: 'DELETE', cookie: admin });
   assert.equal((await send(chat.id, 'x')).status, 409);
+});
+
+test('điện thoại: nhận tin không trùng, giao tin gửi đúng một lần và xác nhận', async (t) => {
+  const { app, call, login } = await start({ seeded: true });
+  t.after(app.close);
+  const admin = await login('admin');
+  const { key } = (await call('/api/admin/accounts/a1/phone', { method: 'POST', cookie: admin, body: {} })).data;
+  const inbound = { method: 'POST', key, body: { name: 'Khách Tư', text: 'còn hàng không', messageId: 'n1' } };
+  assert.equal((await call('/api/phone/inbound', { ...inbound, key: 'sai' })).status, 401);
+  assert.equal((await call('/api/phone/inbound', inbound)).data.duplicate, false);
+  assert.equal((await call('/api/phone/inbound', inbound)).data.duplicate, true);
+  const chat = app.store.db.conversations.find((c) => c.name === 'Khách Tư');
+  await call(`/api/conversations/${chat.id}/messages`, { method: 'POST', cookie: admin, body: { text: 'dạ còn' } });
+  const [out] = (await call('/api/phone/outbox', { key })).data.messages;
+  assert.deepEqual([out.name, out.text], ['Khách Tư', 'dạ còn']);
+  assert.equal((await call('/api/phone/outbox', { key })).data.messages.length, 0);
+  await call('/api/phone/ack', { method: 'POST', key, body: { id: out.id, ok: true } });
+  assert.equal(app.store.db.messages.find((m) => m.id === out.id).status, 'sent');
+  const boot = (await call('/api/bootstrap', { cookie: admin })).data;
+  assert.ok(boot.accounts.every((a) => !('phoneKey' in a)), 'khóa thiết bị không được lộ cho trình duyệt');
+  await call('/api/admin/accounts/a1/phone', { method: 'DELETE', cookie: admin });
+  assert.equal((await call('/api/phone/outbox', { key })).status, 401);
 });
 
 test('không đọc được file ngoài thư mục public', async (t) => {
