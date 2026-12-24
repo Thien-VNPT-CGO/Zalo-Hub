@@ -1,0 +1,11 @@
+# Dữ liệu thật: tài khoản, tin nhắn, khóa kết nối và bản sao lưu
+data/
+
+# Chứng chỉ, khóa và biến môi trường
+*.pem
+*.key
+.env
+
+node_modules/
+*.log
+.claude/settings.local.json

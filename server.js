@@ -1,0 +1,498 @@
+'use strict';
+const http = require('node:http');
+const https = require('node:https');
+const fs = require('node:fs');
+const path = require('node:path');
+const core = require('./lib/core');
+
+const PUBLIC = path.join(__dirname, 'public');
+const MIME = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml' };
+const SESSION_MS = 12 * 3600 * 1000;
+
+function createApp({ file = null, tls = null } = {}) {
+  const store = core.openStore(file);
+  const { db } = store;
+  core.backup(file);
+
+  const sessions = new Map(); // token -> { userId, expires }
+  const clients = new Set(); // kết nối SSE
+  const failures = new Map(); // chống dò mật khẩu
+  const seen = new Map(); // accountId -> lần cuối phần mềm kết nối gọi đến
+  const connected = (accountId) => Date.now() - (seen.get(accountId) || 0) < 60000;
+
+  const fail = (status, message) => Object.assign(new Error(message), { status });
+  const str = (v, max = 200) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
+  const color = (v) => (/^#[0-9a-f]{6}$/i.test(v) ? v : '#6366f1');
+  const find = (list, id, label) => {
+    const item = list.find((x) => x.id === id);
+    if (!item) throw fail(404, `Không tìm thấy ${label}`);
+    return item;
+  };
+
+  const canSee = (user, accountId) => user.role === 'admin' || user.accountIds.includes(accountId);
+  // Nhân viên phải đang trong ca mới dùng được chức năng nhắn tin (admin được miễn).
+  const locked = (user) => user.role !== 'admin' && !core.openRecord(db, user.id);
+  const LOCKED = 'Bạn cần bấm Vào ca để dùng chức năng nhắn tin';
+  const publicUser = ({ passHash, salt, ...u }) => u;
+  const publicAccount = ({ apiKey, ...a }) => ({ ...a, connected: connected(a.id) });
+
+  function userFromRequest(req) {
+    const token = /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
+    const session = token && sessions.get(token);
+    if (!session || session.expires < Date.now()) return null;
+    const user = db.users.find((u) => u.id === session.userId && u.active);
+    return user ? { user, token } : null;
+  }
+
+  function broadcast(type, data, accountId) {
+    for (const c of clients) {
+      const user = db.users.find((u) => u.id === c.userId && u.active);
+      if (!user || (accountId && (!canSee(user, accountId) || locked(user)))) continue;
+      c.res.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    }
+  }
+
+  function receive(account, data) {
+    const result = core.addIncoming(db, account, data);
+    if (!result.duplicate) {
+      store.save();
+      broadcast('message', { conversation: result.conv, message: result.message }, account.id);
+    }
+    return result;
+  }
+
+  function dropSessions(userId, exceptToken) {
+    for (const [token, s] of sessions) if (s.userId === userId && token !== exceptToken) sessions.delete(token);
+    for (const c of clients) if (c.userId === userId && c.token !== exceptToken) c.res.end();
+  }
+
+  function startSession(res, user) {
+    const token = core.uid() + core.uid() + core.uid();
+    sessions.set(token, { userId: user.id, expires: Date.now() + SESSION_MS });
+    res.setHeader('Set-Cookie', `sid=${token}; HttpOnly;${tls ? ' Secure;' : ''} SameSite=Strict; Path=/; Max-Age=${SESSION_MS / 1000}`);
+    return { user: publicUser(user) };
+  }
+
+  function saveUser(user, body) {
+    if (body.name !== undefined) user.name = str(body.name, 60) || user.name;
+    if (body.role !== undefined) user.role = body.role === 'admin' ? 'admin' : 'staff';
+    if (body.active !== undefined) user.active = !!body.active;
+    if (body.color !== undefined) user.color = color(body.color);
+    if (Array.isArray(body.accountIds)) user.accountIds = body.accountIds.filter((id) => db.accounts.some((a) => a.id === id));
+    if (body.password) {
+      if (String(body.password).length < 8) throw fail(400, 'Mật khẩu cần ít nhất 8 ký tự');
+      Object.assign(user, core.hashPassword(String(body.password)));
+    }
+  }
+
+  function createUser(body, role) {
+    const username = str(body.username, 30).toLowerCase();
+    if (!/^[a-z0-9._-]{3,30}$/.test(username)) throw fail(400, 'Tên đăng nhập 3-30 ký tự: chữ không dấu, số, . _ -');
+    if (db.users.some((u) => u.username === username)) throw fail(409, 'Tên đăng nhập đã tồn tại');
+    if (!body.password) throw fail(400, 'Chưa nhập mật khẩu');
+    const user = { id: core.uid(), username, name: username, role, active: true, accountIds: [], color: '#6366f1' };
+    saveUser(user, { ...body, role });
+    db.users.push(user);
+    return user;
+  }
+
+  function stats() {
+    const since = new Date().setHours(0, 0, 0, 0);
+    const today = db.messages.filter((m) => m.at >= since);
+    const worked = core.timesheet(db, since, Date.now()).totals;
+    // Thời gian phản hồi: từ tin khách đầu tiên chưa trả lời đến tin trả lời.
+    const waiting = new Map();
+    const delays = new Map();
+    for (const m of db.messages) {
+      if (m.dir === 'in') { if (!waiting.has(m.convId)) waiting.set(m.convId, m.at); continue; }
+      const from = waiting.get(m.convId);
+      waiting.delete(m.convId);
+      if (from !== undefined && m.at >= since) delays.set(m.userId, [...(delays.get(m.userId) || []), m.at - from]);
+    }
+    return {
+      incoming: today.filter((m) => m.dir === 'in').length,
+      outgoing: today.filter((m) => m.dir === 'out').length,
+      unanswered: waiting.size,
+      staff: db.users.map((u) => {
+        const d = delays.get(u.id) || [];
+        return {
+          id: u.id, name: u.name, color: u.color,
+          sent: today.filter((m) => m.userId === u.id).length,
+          avgReplySec: d.length ? Math.round(d.reduce((a, b) => a + b, 0) / d.length / 1000) : null,
+          online: [...clients].some((c) => c.userId === u.id),
+          since: core.openRecord(db, u.id)?.in || null,
+          workedMs: worked.find((t) => t.userId === u.id)?.ms || 0,
+        };
+      }),
+    };
+  }
+
+  /* ---------- Định tuyến ---------- */
+  const routes = [];
+  const route = (method, pattern, access, handler) =>
+    routes.push({ method, regex: new RegExp(`^${pattern.replace(/:\w+/g, '([\\w-]+)')}$`), access, handler });
+
+  route('GET', '/api/status', 'public', ({ req }) => {
+    const auth = userFromRequest(req);
+    return { needsSetup: db.users.length === 0, user: auth ? publicUser(auth.user) : null };
+  });
+
+  route('POST', '/api/setup', 'public', ({ req, body, res }) => {
+    if (db.users.length) throw fail(403, 'Hệ thống đã được thiết lập');
+    // Chỉ máy chủ được tạo quản trị đầu tiên, tránh người khác trong mạng giành trước.
+    if (!['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress)) {
+      throw fail(403, 'Hãy tạo tài khoản quản trị ngay trên máy chủ (mở bằng localhost)');
+    }
+    const user = createUser(body, 'admin');
+    store.save();
+    return startSession(res, user);
+  });
+
+  route('POST', '/api/login', 'public', ({ req, res, body }) => {
+    const username = str(body.username, 30).toLowerCase();
+    const key = `${req.socket.remoteAddress}|${username}`;
+    const f = failures.get(key);
+    if (f && f.count >= 5 && Date.now() - f.at < 60000) throw fail(429, 'Sai quá nhiều lần, thử lại sau 1 phút');
+    const user = db.users.find((u) => u.username === username);
+    if (!user || !core.checkPassword(user, String(body.password || ''))) {
+      failures.set(key, { count: f && Date.now() - f.at < 60000 ? f.count + 1 : 1, at: Date.now() });
+      throw fail(401, 'Sai tên đăng nhập hoặc mật khẩu');
+    }
+    if (!user.active) throw fail(403, 'Tài khoản đã bị khóa');
+    failures.delete(key);
+    return startSession(res, user);
+  });
+
+  route('POST', '/api/logout', 'user', ({ token }) => {
+    sessions.delete(token);
+    for (const c of clients) if (c.token === token) c.res.end();
+    return {};
+  });
+
+  route('POST', '/api/password', 'user', ({ user, token, body }) => {
+    if (!core.checkPassword(user, String(body.current || ''))) throw fail(400, 'Mật khẩu hiện tại không đúng');
+    if (!body.password) throw fail(400, 'Chưa nhập mật khẩu mới');
+    saveUser(user, { password: body.password });
+    dropSessions(user.id, token); // đăng xuất các thiết bị khác
+    store.save();
+    return {};
+  });
+
+  route('GET', '/api/bootstrap', 'user', ({ user }) => ({
+    me: publicUser(user),
+    accounts: db.accounts.filter((a) => canSee(user, a.id)).map(publicAccount),
+    conversations: locked(user) ? [] : db.conversations.filter((c) => canSee(user, c.accountId)),
+    users: db.users.map((u) => ({ id: u.id, name: u.name, color: u.color })),
+    quickReplies: db.quickReplies,
+    checkedIn: core.openRecord(db, user.id),
+  }));
+
+  const conversation = (user, id) => {
+    if (locked(user)) throw fail(403, LOCKED);
+    const conv = find(db.conversations, id, 'hội thoại');
+    if (!canSee(user, conv.accountId)) throw fail(403, 'Bạn không được phân công tài khoản Zalo này');
+    return conv;
+  };
+
+  route('GET', '/api/conversations/:id/messages', 'user', ({ user, params }) => {
+    const conv = conversation(user, params[0]);
+    return { messages: db.messages.filter((m) => m.convId === conv.id).slice(-200), connected: connected(conv.accountId) };
+  });
+
+  route('POST', '/api/conversations/:id/messages', 'user', ({ user, params, body }) => {
+    const conv = conversation(user, params[0]);
+    const text = str(body.text, 2000);
+    if (!text) throw fail(400, 'Tin nhắn trống');
+    const message = core.addOutgoing(db, conv, user, text, 'queued');
+    store.save();
+    broadcast('message', { conversation: conv, message }, conv.accountId);
+    return { message };
+  });
+
+  route('PATCH', '/api/conversations/:id', 'user', ({ user, params, body }) => {
+    const conv = conversation(user, params[0]);
+    if (body.read) conv.unread = 0;
+    if (body.note !== undefined) conv.note = str(body.note, 2000);
+    if (Array.isArray(body.tags)) conv.tags = body.tags.map((t) => str(t, 30)).filter(Boolean).slice(0, 10);
+    if (body.assigneeId !== undefined) {
+      conv.assigneeId = body.assigneeId ? find(db.users, body.assigneeId, 'nhân viên').id : null;
+    }
+    store.save();
+    broadcast('conversation', conv, conv.accountId);
+    return { conversation: conv };
+  });
+
+  // Gửi rõ 'in' hoặc 'out' để bấm hai lần (hoặc hai tab) không bị đảo trạng thái.
+  route('POST', '/api/attendance', 'user', ({ user, body }) => {
+    if (body.action !== 'in' && body.action !== 'out') throw fail(400, 'Thiếu thao tác vào ca hoặc ra ca');
+    let record = core.openRecord(db, user.id);
+    if (body.action === 'in' && !record) db.attendance.push((record = { id: core.uid(), userId: user.id, in: Date.now(), out: null }));
+    if (body.action === 'out' && record) record.out = Date.now();
+    store.save();
+    broadcast('attendance', { userId: user.id });
+    return { checkedIn: record && !record.out ? record : null };
+  });
+
+  // Nhân viên chỉ xem được giờ công của mình; admin xem tất cả.
+  route('GET', '/api/timesheet', 'user', ({ user, query }) => {
+    const day = (key, offset) => {
+      const m = /^(\d{4})-(\d\d)-(\d\d)$/.exec(query.get(key) || '');
+      if (!m) throw fail(400, 'Ngày không hợp lệ');
+      return new Date(+m[1], +m[2] - 1, +m[3] + offset).getTime();
+    };
+    const own = user.role !== 'admin' || query.get('mine') === '1';
+    return core.timesheet(db, day('from', 0), day('to', 1), Date.now(), own ? user.id : null);
+  });
+
+  // Admin sửa lượt chấm công khi nhân viên quên bấm.
+  route('PATCH', '/api/admin/attendance/:id', 'admin', ({ user: me, params, body }) => {
+    const record = find(db.attendance, params[0], 'lượt chấm công');
+    const start = Number(body.in);
+    const end = body.out === null ? null : Number(body.out);
+    const now = Date.now();
+    if (!Number.isFinite(start) || start > now || (end !== null && !(end > start && end <= now))) {
+      throw fail(400, 'Giờ ra phải sau giờ vào và không được ở tương lai');
+    }
+    if (end === null && record.out !== null) throw fail(400, 'Cần nhập giờ ra');
+    const overlap = db.attendance.some((a) => a !== record && a.userId === record.userId && a.in < (end ?? now) && (a.out ?? now) > start);
+    if (overlap) throw fail(409, 'Trùng giờ với một lượt chấm công khác của nhân viên này');
+    Object.assign(record, { in: start, out: end, editedBy: me.id, editedAt: now });
+    store.save();
+    broadcast('attendance', { userId: record.userId });
+    return { record };
+  });
+
+  route('GET', '/api/my-schedule', 'user', ({ user }) => ({
+    schedule: db.schedule.filter((s) => s.userId === user.id && s.date >= core.ymd(new Date())),
+    shifts: db.shifts,
+  }));
+
+  /* ----- Admin ----- */
+  route('GET', '/api/admin/overview', 'admin', () => ({
+    users: db.users.map(publicUser),
+    accounts: db.accounts.map((a) => ({ ...a, connected: connected(a.id) })),
+    shifts: db.shifts,
+    schedule: db.schedule,
+    quickReplies: db.quickReplies,
+    stats: stats(),
+  }));
+
+  route('POST', '/api/admin/users', 'admin', ({ body }) => {
+    const user = createUser(body, body.role === 'admin' ? 'admin' : 'staff');
+    store.save();
+    return { user: publicUser(user) };
+  });
+
+  route('PATCH', '/api/admin/users/:id', 'admin', ({ user: me, token, params, body }) => {
+    const user = find(db.users, params[0], 'nhân viên');
+    if (user.id === me.id && (body.active === false || (body.role && body.role !== 'admin'))) {
+      throw fail(400, 'Không thể tự khóa hoặc tự hạ quyền của mình');
+    }
+    const draft = { ...user };
+    saveUser(draft, body); // lỗi kiểm tra thì user gốc không đổi
+    Object.assign(user, draft);
+    const open = body.active === false && core.openRecord(db, user.id);
+    if (open) open.out = Date.now(); // khóa tài khoản thì chốt giờ công luôn
+    if (body.password || body.active === false || body.role) dropSessions(user.id, token);
+    store.save();
+    broadcast('refresh', {});
+    return { user: publicUser(user) };
+  });
+
+  route('POST', '/api/admin/accounts', 'admin', ({ body }) => {
+    const name = str(body.name, 60);
+    if (!name) throw fail(400, 'Chưa đặt tên tài khoản Zalo');
+    const account = { id: core.uid(), name, phone: str(body.phone, 20), color: color(body.color), apiKey: core.uid() + core.uid() };
+    db.accounts.push(account);
+    store.save();
+    broadcast('refresh', {});
+    return { account };
+  });
+
+  route('DELETE', '/api/admin/accounts/:id', 'admin', ({ params }) => {
+    const account = find(db.accounts, params[0], 'tài khoản Zalo');
+    const convs = new Set(db.conversations.filter((c) => c.accountId === account.id).map((c) => c.id));
+    db.accounts.splice(db.accounts.indexOf(account), 1);
+    db.conversations = db.conversations.filter((c) => !convs.has(c.id));
+    db.messages = db.messages.filter((m) => !convs.has(m.convId));
+    for (const u of db.users) u.accountIds = u.accountIds.filter((id) => id !== account.id);
+    store.save();
+    broadcast('refresh', {});
+    return {};
+  });
+
+  route('POST', '/api/admin/shifts', 'admin', ({ body }) => {
+    const time = /^([01]\d|2[0-3]):[0-5]\d$/;
+    const name = str(body.name, 40);
+    if (!name || !time.test(body.start) || !time.test(body.end)) throw fail(400, 'Cần tên ca, giờ bắt đầu và giờ kết thúc');
+    const shift = { id: core.uid(), name, start: body.start, end: body.end, color: color(body.color) };
+    db.shifts.push(shift);
+    store.save();
+    return { shift };
+  });
+
+  route('DELETE', '/api/admin/shifts/:id', 'admin', ({ params }) => {
+    const shift = find(db.shifts, params[0], 'ca');
+    db.shifts.splice(db.shifts.indexOf(shift), 1);
+    db.schedule = db.schedule.filter((s) => s.shiftId !== shift.id);
+    store.save();
+    return {};
+  });
+
+  // Bật/tắt một nhân viên trong một ca của một ngày.
+  route('POST', '/api/admin/schedule', 'admin', ({ body }) => {
+    const user = find(db.users, body.userId, 'nhân viên');
+    const shift = find(db.shifts, body.shiftId, 'ca');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(body.date)) throw fail(400, 'Ngày không hợp lệ');
+    const i = db.schedule.findIndex((s) => s.userId === user.id && s.shiftId === shift.id && s.date === body.date);
+    if (i >= 0) db.schedule.splice(i, 1);
+    else db.schedule.push({ id: core.uid(), userId: user.id, shiftId: shift.id, date: body.date });
+    store.save();
+    broadcast('refresh', {});
+    return {};
+  });
+
+  route('PUT', '/api/admin/settings', 'admin', ({ body }) => {
+    if (Array.isArray(body.quickReplies)) db.quickReplies = body.quickReplies.map((t) => str(t, 500)).filter(Boolean).slice(0, 30);
+    store.save();
+    broadcast('refresh', {});
+    return {};
+  });
+
+  /* ----- Cầu nối với phần mềm chạy cạnh Zalo (xác thực bằng khóa của tài khoản) ----- */
+  route('POST', '/api/bridge/inbound', 'bridge', ({ account, body }) => {
+    const data = {
+      externalId: str(body.externalId, 80), name: str(body.name, 80), phone: str(body.phone, 20),
+      text: str(body.text, 2000), messageId: str(body.messageId, 80),
+    };
+    if (!data.externalId || !data.text) throw fail(400, 'Thiếu externalId hoặc text');
+    const { message, duplicate } = receive(account, data);
+    return { id: message.id, duplicate };
+  });
+
+  route('GET', '/api/bridge/outbox', 'bridge', ({ account }) => ({
+    messages: db.messages.flatMap((m) => {
+      if (m.status !== 'queued') return [];
+      const conv = db.conversations.find((c) => c.id === m.convId && c.accountId === account.id);
+      return conv ? [{ id: m.id, externalId: conv.externalId, text: m.text, at: m.at }] : [];
+    }),
+  }));
+
+  route('POST', '/api/bridge/ack', 'bridge', ({ account, body }) => {
+    const message = find(db.messages, body.id, 'tin nhắn');
+    const conv = db.conversations.find((c) => c.id === message.convId && c.accountId === account.id);
+    if (!conv || message.status !== 'queued') throw fail(404, 'Không có tin đang chờ gửi');
+    message.status = body.ok === false ? 'failed' : 'sent';
+    store.save();
+    broadcast('status', { id: message.id, convId: conv.id, status: message.status }, account.id);
+    return {};
+  });
+
+  /* ---------- HTTP ---------- */
+  async function readBody(req) {
+    if (req.method === 'GET' || req.method === 'DELETE') return {};
+    // Bắt buộc JSON để trang web lạ không gửi được form giả mạo.
+    if (!String(req.headers['content-type']).startsWith('application/json')) throw fail(415, 'Cần gửi JSON');
+    let size = 0;
+    const chunks = [];
+    for await (const chunk of req) {
+      size += chunk.length;
+      if (size > 100000) throw fail(413, 'Dữ liệu quá lớn');
+      chunks.push(chunk);
+    }
+    let body;
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}'); } catch { throw fail(400, 'JSON không hợp lệ'); }
+    if (!body || typeof body !== 'object') throw fail(400, 'JSON không hợp lệ');
+    return body;
+  }
+
+  async function handle(req, res) {
+    const { pathname, searchParams } = new URL(req.url, 'http://localhost');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    if (pathname === '/api/events') {
+      const auth = userFromRequest(req);
+      if (!auth) { res.writeHead(401).end(); return; }
+      res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+      res.write('retry: 3000\n\n');
+      const client = { res, userId: auth.user.id, token: auth.token };
+      clients.add(client);
+      req.on('close', () => clients.delete(client));
+      return;
+    }
+    if (pathname.startsWith('/api/')) {
+      let status = 200;
+      let result;
+      try {
+        let match;
+        const r = routes.find((x) => x.method === req.method && (match = x.regex.exec(pathname)));
+        if (!r) throw fail(404, 'Không có đường dẫn này');
+        const ctx = { req, res, params: match.slice(1), query: searchParams };
+        if (r.access === 'bridge') {
+          ctx.account = db.accounts.find((a) => a.apiKey === req.headers['x-api-key']);
+          if (!ctx.account) throw fail(401, 'Khóa kết nối không đúng');
+          seen.set(ctx.account.id, Date.now());
+        } else if (r.access !== 'public') {
+          const auth = userFromRequest(req);
+          if (!auth) throw fail(401, 'Chưa đăng nhập');
+          if (r.access === 'admin' && auth.user.role !== 'admin') throw fail(403, 'Chỉ quản trị viên được dùng');
+          Object.assign(ctx, auth);
+        }
+        ctx.body = await readBody(req);
+        result = r.handler(ctx);
+      } catch (e) {
+        status = e.status || 500;
+        if (status === 500) console.error(e);
+        result = { error: status === 500 ? 'Lỗi máy chủ' : e.message };
+      }
+      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(result));
+      return;
+    }
+    const target = path.join(PUBLIC, pathname === '/' ? 'index.html' : pathname);
+    if (!target.startsWith(PUBLIC + path.sep)) { res.writeHead(403).end(); return; }
+    fs.readFile(target, (err, data) => {
+      if (err) { res.writeHead(404).end('Không tìm thấy'); return; }
+      res.writeHead(200, { 'Content-Type': `${MIME[path.extname(target)] || 'application/octet-stream'}; charset=utf-8` });
+      res.end(data);
+    });
+  }
+
+  const listener = (req, res) => {
+    handle(req, res).catch((e) => { console.error(e); res.destroy(); });
+  };
+  const server = tls ? https.createServer(tls, listener) : http.createServer(listener);
+
+  const timers = [
+    setInterval(() => { for (const c of clients) c.res.write(': ping\n\n'); }, 25000),
+    setInterval(() => {
+      try { store.flush(); core.backup(file); } catch (e) { console.error('Không sao lưu được dữ liệu:', e); }
+    }, 3600000),
+  ];
+
+  function close() {
+    timers.forEach(clearInterval);
+    for (const c of clients) c.res.end();
+    server.closeAllConnections();
+    store.flush();
+    return new Promise((resolve) => server.close(resolve));
+  }
+
+  return { server, store, close };
+}
+
+module.exports = { createApp };
+
+if (require.main === module) {
+  const { TLS_CERT, TLS_KEY } = process.env;
+  const tls = TLS_CERT && TLS_KEY ? { cert: fs.readFileSync(TLS_CERT), key: fs.readFileSync(TLS_KEY) } : null;
+  const dataDir = process.env.DATA_DIR || path.join(__dirname, 'data');
+  const app = createApp({ file: path.join(dataDir, 'db.json'), tls });
+  const port = Number(process.env.PORT) || 3000;
+  const host = process.env.HOST || '127.0.0.1';
+  app.server.listen(port, host, () => {
+    console.log(`Đang chạy tại ${tls ? 'https' : 'http'}://localhost:${port}`);
+    if (!tls && host !== '127.0.0.1') console.warn('CẢNH BÁO: đang mở cho mạng mà không có HTTPS, mật khẩu truyền đi không được mã hóa.');
+  });
+  process.on('SIGINT', () => app.close().then(() => process.exit(0)));
+}

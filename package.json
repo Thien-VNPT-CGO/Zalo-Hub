@@ -1,0 +1,11 @@
+{
+  "name": "group-zalo-chat",
+  "version": "1.0.0",
+  "description": "Hộp thư chung cho nhiều tài khoản Zalo, phân quyền và quản lý ca",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "engines": { "node": ">=20" }
+}
