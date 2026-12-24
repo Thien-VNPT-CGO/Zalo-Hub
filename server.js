@@ -4,12 +4,13 @@ const https = require('node:https');
 const fs = require('node:fs');
 const path = require('node:path');
 const core = require('./lib/core');
+const { createZalo } = require('./lib/zalo');
 
 const PUBLIC = path.join(__dirname, 'public');
 const MIME = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml' };
 const SESSION_MS = 12 * 3600 * 1000;
 
-function createApp({ file = null, tls = null } = {}) {
+function createApp({ file = null, tls = null, Zalo } = {}) {
   const store = core.openStore(file);
   const { db } = store;
   core.backup(file);
@@ -17,8 +18,8 @@ function createApp({ file = null, tls = null } = {}) {
   const sessions = new Map(); // token -> { userId, expires }
   const clients = new Set(); // kết nối SSE
   const failures = new Map(); // chống dò mật khẩu
-  const seen = new Map(); // accountId -> lần cuối phần mềm kết nối gọi đến
-  const connected = (accountId) => Date.now() - (seen.get(accountId) || 0) < 60000;
+  // Máy chủ tắt giữa chừng thì không biết tin đã đi chưa: báo lỗi để nhân viên kiểm tra.
+  for (const m of db.messages) if (m.status === 'sending' || m.status === 'queued') m.status = 'failed';
 
   const fail = (status, message) => Object.assign(new Error(message), { status });
   const str = (v, max = 200) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
@@ -34,7 +35,7 @@ function createApp({ file = null, tls = null } = {}) {
   const locked = (user) => user.role !== 'admin' && !core.openRecord(db, user.id);
   const LOCKED = 'Bạn cần bấm Vào ca để dùng chức năng nhắn tin';
   const publicUser = ({ passHash, salt, ...u }) => u;
-  const publicAccount = ({ apiKey, ...a }) => ({ ...a, connected: connected(a.id) });
+  const publicAccount = ({ zaloId, ...a }) => ({ ...a, connected: zalo.connected(a.id) });
 
   function userFromRequest(req) {
     const token = /(?:^|;\s*)sid=([a-f0-9]+)/.exec(req.headers.cookie || '')?.[1];
@@ -60,6 +61,33 @@ function createApp({ file = null, tls = null } = {}) {
     }
     return result;
   }
+
+  const zalo = createZalo({
+    dir: file && path.join(path.dirname(file), 'zalo'),
+    Zalo,
+    onIncoming(accountId, data) {
+      const account = db.accounts.find((a) => a.id === accountId);
+      if (account) receive(account, data);
+    },
+    onSelf(accountId, data) {
+      const result = core.addFromPhone(db, accountId, data);
+      store.save();
+      if (result) broadcast('message', { conversation: result.conv, message: result.message }, accountId);
+    },
+    onState(accountId) {
+      broadcast('zalo', { accountId, connected: zalo.connected(accountId) }, accountId);
+    },
+    // Một tài khoản trên web chỉ gắn với đúng một Zalo, tránh trộn khách của hai số.
+    onIdentity(accountId, zaloId) {
+      const account = db.accounts.find((a) => a.id === accountId);
+      if (!account) return 'Tài khoản đã bị xóa.';
+      if (db.accounts.some((a) => a !== account && a.zaloId === zaloId)) return 'Zalo này đã được thêm ở tài khoản khác.';
+      if (account.zaloId && account.zaloId !== zaloId) return 'Bạn quét bằng một Zalo khác với lần trước. Hãy tạo tài khoản mới cho Zalo này.';
+      account.zaloId = zaloId;
+      store.save();
+      return null;
+    },
+  });
 
   function dropSessions(userId, exceptToken) {
     for (const [token, s] of sessions) if (s.userId === userId && token !== exceptToken) sessions.delete(token);
@@ -104,6 +132,7 @@ function createApp({ file = null, tls = null } = {}) {
     const waiting = new Map();
     const delays = new Map();
     for (const m of db.messages) {
+      if (m.status === 'failed') continue;
       if (m.dir === 'in') { if (!waiting.has(m.convId)) waiting.set(m.convId, m.at); continue; }
       const from = waiting.get(m.convId);
       waiting.delete(m.convId);
@@ -196,18 +225,33 @@ function createApp({ file = null, tls = null } = {}) {
 
   route('GET', '/api/conversations/:id/messages', 'user', ({ user, params }) => {
     const conv = conversation(user, params[0]);
-    return { messages: db.messages.filter((m) => m.convId === conv.id).slice(-200), connected: connected(conv.accountId) };
+    return { messages: db.messages.filter((m) => m.convId === conv.id).slice(-200), connected: zalo.connected(conv.accountId) };
   });
 
   route('POST', '/api/conversations/:id/messages', 'user', ({ user, params, body }) => {
     const conv = conversation(user, params[0]);
     const text = str(body.text, 2000);
     if (!text) throw fail(400, 'Tin nhắn trống');
-    const message = core.addOutgoing(db, conv, user, text, 'queued');
+    if (!zalo.connected(conv.accountId)) throw fail(409, 'Tài khoản Zalo này chưa kết nối, chưa gửi được');
+    const message = core.addOutgoing(db, conv, user, text, 'sending');
     store.save();
     broadcast('message', { conversation: conv, message }, conv.accountId);
+    deliver(conv, message);
     return { message };
   });
+
+  async function deliver(conv, message) {
+    try {
+      const messageId = await zalo.send(conv.accountId, conv.externalId, message.text);
+      if (messageId) message.externalId = messageId;
+      message.status = 'sent';
+    } catch (e) {
+      console.error('Không gửi được tin Zalo:', e?.message || e);
+      message.status = 'failed';
+    }
+    store.save();
+    broadcast('status', { id: message.id, convId: conv.id, status: message.status }, conv.accountId);
+  }
 
   route('PATCH', '/api/conversations/:id', 'user', ({ user, params, body }) => {
     const conv = conversation(user, params[0]);
@@ -270,7 +314,7 @@ function createApp({ file = null, tls = null } = {}) {
   /* ----- Admin ----- */
   route('GET', '/api/admin/overview', 'admin', () => ({
     users: db.users.map(publicUser),
-    accounts: db.accounts.map((a) => ({ ...a, connected: connected(a.id) })),
+    accounts: db.accounts.map((a) => ({ ...publicAccount(a), error: zalo.status(a.id).error })),
     shifts: db.shifts,
     schedule: db.schedule,
     quickReplies: db.quickReplies,
@@ -302,17 +346,29 @@ function createApp({ file = null, tls = null } = {}) {
   route('POST', '/api/admin/accounts', 'admin', ({ body }) => {
     const name = str(body.name, 60);
     if (!name) throw fail(400, 'Chưa đặt tên tài khoản Zalo');
-    const account = { id: core.uid(), name, phone: str(body.phone, 20), color: color(body.color), apiKey: core.uid() + core.uid() };
+    const account = { id: core.uid(), name, phone: str(body.phone, 20), color: color(body.color) };
     db.accounts.push(account);
     store.save();
     broadcast('refresh', {});
-    return { account };
+    return { account: publicAccount(account) };
+  });
+
+  const accountOf = (id) => find(db.accounts, id, 'tài khoản Zalo');
+  route('POST', '/api/admin/accounts/:id/connect', 'admin', ({ params }) => {
+    zalo.connect(accountOf(params[0]).id);
+    return zalo.status(params[0]);
+  });
+  route('GET', '/api/admin/accounts/:id/connect', 'admin', ({ params }) => zalo.status(accountOf(params[0]).id));
+  route('DELETE', '/api/admin/accounts/:id/connect', 'admin', ({ params }) => {
+    zalo.disconnect(accountOf(params[0]).id);
+    return {};
   });
 
   route('DELETE', '/api/admin/accounts/:id', 'admin', ({ params }) => {
     const account = find(db.accounts, params[0], 'tài khoản Zalo');
     const convs = new Set(db.conversations.filter((c) => c.accountId === account.id).map((c) => c.id));
     db.accounts.splice(db.accounts.indexOf(account), 1);
+    zalo.disconnect(account.id);
     db.conversations = db.conversations.filter((c) => !convs.has(c.id));
     db.messages = db.messages.filter((m) => !convs.has(m.convId));
     for (const u of db.users) u.accountIds = u.accountIds.filter((id) => id !== account.id);
@@ -359,35 +415,6 @@ function createApp({ file = null, tls = null } = {}) {
     return {};
   });
 
-  /* ----- Cầu nối với phần mềm chạy cạnh Zalo (xác thực bằng khóa của tài khoản) ----- */
-  route('POST', '/api/bridge/inbound', 'bridge', ({ account, body }) => {
-    const data = {
-      externalId: str(body.externalId, 80), name: str(body.name, 80), phone: str(body.phone, 20),
-      text: str(body.text, 2000), messageId: str(body.messageId, 80),
-    };
-    if (!data.externalId || !data.text) throw fail(400, 'Thiếu externalId hoặc text');
-    const { message, duplicate } = receive(account, data);
-    return { id: message.id, duplicate };
-  });
-
-  route('GET', '/api/bridge/outbox', 'bridge', ({ account }) => ({
-    messages: db.messages.flatMap((m) => {
-      if (m.status !== 'queued') return [];
-      const conv = db.conversations.find((c) => c.id === m.convId && c.accountId === account.id);
-      return conv ? [{ id: m.id, externalId: conv.externalId, text: m.text, at: m.at }] : [];
-    }),
-  }));
-
-  route('POST', '/api/bridge/ack', 'bridge', ({ account, body }) => {
-    const message = find(db.messages, body.id, 'tin nhắn');
-    const conv = db.conversations.find((c) => c.id === message.convId && c.accountId === account.id);
-    if (!conv || message.status !== 'queued') throw fail(404, 'Không có tin đang chờ gửi');
-    message.status = body.ok === false ? 'failed' : 'sent';
-    store.save();
-    broadcast('status', { id: message.id, convId: conv.id, status: message.status }, account.id);
-    return {};
-  });
-
   /* ---------- HTTP ---------- */
   async function readBody(req) {
     if (req.method === 'GET' || req.method === 'DELETE') return {};
@@ -428,11 +455,7 @@ function createApp({ file = null, tls = null } = {}) {
         const r = routes.find((x) => x.method === req.method && (match = x.regex.exec(pathname)));
         if (!r) throw fail(404, 'Không có đường dẫn này');
         const ctx = { req, res, params: match.slice(1), query: searchParams };
-        if (r.access === 'bridge') {
-          ctx.account = db.accounts.find((a) => a.apiKey === req.headers['x-api-key']);
-          if (!ctx.account) throw fail(401, 'Khóa kết nối không đúng');
-          seen.set(ctx.account.id, Date.now());
-        } else if (r.access !== 'public') {
+        if (r.access !== 'public') {
           const auth = userFromRequest(req);
           if (!auth) throw fail(401, 'Chưa đăng nhập');
           if (r.access === 'admin' && auth.user.role !== 'admin') throw fail(403, 'Chỉ quản trị viên được dùng');
@@ -472,13 +495,14 @@ function createApp({ file = null, tls = null } = {}) {
 
   function close() {
     timers.forEach(clearInterval);
+    zalo.close();
     for (const c of clients) c.res.end();
     server.closeAllConnections();
     store.flush();
     return new Promise((resolve) => server.close(resolve));
   }
 
-  return { server, store, close };
+  return { server, store, close, restore: () => zalo.restore(db.accounts.map((a) => a.id)) };
 }
 
 module.exports = { createApp };
@@ -491,6 +515,7 @@ if (require.main === module) {
   const port = Number(process.env.PORT) || 3000;
   const host = process.env.HOST || '127.0.0.1';
   app.server.listen(port, host, () => {
+    app.restore();
     console.log(`Đang chạy tại ${tls ? 'https' : 'http'}://localhost:${port}`);
     if (!tls && host !== '127.0.0.1') console.warn('CẢNH BÁO: đang mở cho mạng mà không có HTTPS, mật khẩu truyền đi không được mã hóa.');
   });

@@ -4,37 +4,70 @@ const assert = require('node:assert');
 const { createApp } = require('../server');
 const { timesheet, hashPassword, addIncoming, backup } = require('../lib/core');
 const fs = require('node:fs');
+const { EventEmitter } = require('node:events');
 const os = require('node:os');
 const path = require('node:path');
 
 const PASSWORD = 'mat-khau-chi-dung-cho-test';
 
+// Thư viện Zalo giả: ghi lại tin gửi đi, cho test tự phát tin đến. Không gọi ra mạng.
+function fakeZalo(ownId = 'zalo-1') {
+  const world = { sent: [], listener: null, qrAbort: 0 };
+  const api = () => {
+    const listener = new EventEmitter();
+    listener.start = () => listener.emit('connected');
+    listener.stop = () => {};
+    world.listener = listener;
+    return {
+      listener,
+      getOwnId: () => ownId,
+      sendMessage: async (text, to) => { world.sent.push({ text, to }); return { message: { msgId: 900 + world.sent.length } }; },
+    };
+  };
+  world.Zalo = class {
+    async loginQR(options, callback) {
+      const actions = { abort: () => { world.qrAbort += 1; }, retry: () => {} };
+      callback({ type: 0, data: { image: 'QUJD' }, actions });
+      await new Promise((r) => setTimeout(r, 30));
+      callback({ type: 4, data: { cookie: [], imei: 'i', userAgent: 'u' }, actions: null });
+      return api();
+    }
+    async login() { return api(); }
+  };
+  return world;
+}
+
 // Dữ liệu chỉ dùng cho test: 3 tài khoản Zalo, 1 admin, 2 nhân viên, mỗi Zalo một hội thoại.
 function fixtures(db) {
-  db.accounts.push(...['a1', 'a2', 'a3'].map((id) => ({ id, name: id, phone: '', color: '#000000', apiKey: `key-${id}` })));
+  db.accounts.push(...['a1', 'a2', 'a3'].map((id) => ({ id, name: id, phone: '', color: '#000000' })));
   for (const [username, role, accountIds] of [['admin', 'admin', []], ['lan', 'staff', ['a1', 'a2', 'a3']], ['minh', 'staff', ['a2', 'a3']]]) {
     db.users.push({ id: username, username, name: username, role, accountIds, active: true, color: '#000000', ...hashPassword(PASSWORD) });
   }
   for (const account of db.accounts) addIncoming(db, account, { externalId: `k-${account.id}`, text: 'xin chào' });
 }
 
-async function start({ seeded = false } = {}) {
-  const app = createApp();
+async function start({ seeded = false, Zalo = fakeZalo().Zalo } = {}) {
+  const app = createApp({ Zalo });
   if (seeded) fixtures(app.store.db);
   await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
   const base = `http://127.0.0.1:${app.server.address().port}`;
-  const call = async (path, { method = 'GET', body, cookie, key } = {}) => {
+  const call = async (path, { method = 'GET', body, cookie } = {}) => {
     const headers = {};
     if (body) headers['Content-Type'] = 'application/json';
     if (cookie) headers.Cookie = cookie;
-    if (key) headers['X-Api-Key'] = key;
     const res = await fetch(base + path, { method, headers, body: body && JSON.stringify(body) });
     return { status: res.status, data: await res.json(), cookie: res.headers.get('set-cookie')?.split(';')[0] };
   };
   const login = async (name) => {
     return (await call('/api/login', { method: 'POST', body: { username: name, password: PASSWORD } })).cookie;
   };
-  return { app, call, login, base };
+  // Kết nối Zalo giả cho một tài khoản và chờ đến khi xong.
+  const link = async (cookie, accountId) => {
+    await call(`/api/admin/accounts/${accountId}/connect`, { method: 'POST', cookie, body: {} });
+    await new Promise((r) => setTimeout(r, 80));
+    return (await call(`/api/admin/accounts/${accountId}/connect`, { cookie })).data;
+  };
+  return { app, call, login, base, link };
 }
 
 test('nhân viên chỉ thấy Zalo được phân công và không vào được trang quản trị', async (t) => {
@@ -62,10 +95,11 @@ test('khóa tài khoản thì phiên đăng nhập hết hiệu lực', async (t
 });
 
 test('chưa vào ca thì chức năng nhắn tin bị khóa, ra ca thì khóa lại', async (t) => {
-  const { app, call, login, base } = await start({ seeded: true });
+  const { app, call, login, base, link } = await start({ seeded: true });
   t.after(app.close);
   const [admin, lan] = [await login('admin'), await login('lan')];
   const conv = app.store.db.conversations[0];
+  await link(admin, conv.accountId);
   const path = `/api/conversations/${conv.id}/messages`;
   const attend = (action) => call('/api/attendance', { method: 'POST', cookie: lan, body: { action } });
   const send = (cookie, text) => call(path, { method: 'POST', cookie, body: { text } });
@@ -113,23 +147,43 @@ test('nhân viên chỉ xem được giờ công của mình, admin sửa đư�
   assert.equal((await call(range, { cookie: lan })).data.totals[0].ms, 3600000);
 });
 
-test('cầu nối: nhận tin, không trùng, xếp hàng gửi và xác nhận', async (t) => {
-  const { app, call } = await start();
+test('quét QR, nhận tin, gửi tin và ghi tin trả lời từ điện thoại', async (t) => {
+  const zalo = fakeZalo();
+  const { app, call, login, link } = await start({ seeded: true, Zalo: zalo.Zalo });
   t.after(app.close);
-  const setup = await call('/api/setup', { method: 'POST', body: { username: 'chu', name: 'Chủ', password: 'mat-khau-thu-1' } });
-  const cookie = setup.cookie;
-  const { account } = (await call('/api/admin/accounts', { method: 'POST', cookie, body: { name: 'Z1' } })).data;
-  const inbound = { method: 'POST', key: account.apiKey, body: { externalId: 'k1', name: 'Khách', text: 'hi', messageId: 'm1' } };
-  assert.equal((await call('/api/bridge/inbound', inbound)).data.duplicate, false);
-  assert.equal((await call('/api/bridge/inbound', inbound)).data.duplicate, true);
-  assert.equal((await call('/api/bridge/inbound', { ...inbound, key: 'sai' })).status, 401);
+  const admin = await login('admin');
+  const send = (id, text) => call(`/api/conversations/${id}/messages`, { method: 'POST', cookie: admin, body: { text } });
   const conv = app.store.db.conversations[0];
-  await call(`/api/conversations/${conv.id}/messages`, { method: 'POST', cookie, body: { text: 'dạ' } });
-  const outbox = (await call('/api/bridge/outbox', { key: account.apiKey })).data.messages;
-  assert.equal(outbox.length, 1);
-  await call('/api/bridge/ack', { method: 'POST', key: account.apiKey, body: { id: outbox[0].id } });
-  assert.equal((await call('/api/bridge/outbox', { key: account.apiKey })).data.messages.length, 0);
-  assert.equal((await call('/api/setup', { method: 'POST', body: { username: 'x12', password: '12345678' } })).status, 403);
+  assert.equal((await send(conv.id, 'dạ')).status, 409, 'chưa kết nối thì không nhận tin gửi');
+
+  const first = await call(`/api/admin/accounts/a1/connect`, { method: 'POST', cookie: admin, body: {} });
+  assert.equal(first.data.state, 'qr');
+  assert.equal(first.data.qr, 'data:image/png;base64,QUJD');
+  assert.equal((await link(admin, 'a1')).state, 'connected');
+
+  const incoming = { type: 0, threadId: 'kh-9', isSelf: false, data: { msgId: '1', content: 'còn hàng không', dName: 'Khách Chín' } };
+  zalo.listener.emit('message', incoming);
+  zalo.listener.emit('message', incoming); // Zalo gửi lặp
+  zalo.listener.emit('message', { ...incoming, type: 1 }); // tin nhóm bị bỏ qua
+  const chat = app.store.db.conversations.find((c) => c.externalId === 'kh-9');
+  assert.equal(chat.unread, 1);
+  assert.equal(chat.name, 'Khách Chín');
+
+  assert.equal((await send(chat.id, 'dạ còn ạ')).status, 200);
+  await new Promise((r) => setTimeout(r, 30));
+  assert.deepEqual(zalo.sent, [{ text: 'dạ còn ạ', to: 'kh-9' }]);
+  const own = (msgId, content, threadId = 'kh-9') => zalo.listener.emit('message', { type: 0, threadId, isSelf: true, data: { msgId, content } });
+  own(901, 'dạ còn ạ'); // tin vừa gửi dội về
+  own('77', 'trả lời từ điện thoại');
+  own('78', 'nhắn cho bạn bè', 'nguoi-la'); // không phải khách: không tạo hội thoại
+  zalo.listener.emit('message', { ...incoming, data: { msgId: '2', content: { href: 'anh.jpg' } } });
+  const texts = app.store.db.messages.filter((m) => m.convId === chat.id).map((m) => [m.dir, m.status, m.text.slice(0, 12)]);
+  assert.deepEqual(texts, [['in', undefined, 'còn hàng khô'], ['out', 'sent', 'dạ còn ạ'], ['out', 'sent', 'trả lời từ đ'], ['in', undefined, '[Ảnh, tệp ho']]);
+  assert.ok(!app.store.db.conversations.some((c) => c.externalId === 'nguoi-la'));
+
+  assert.equal((await link(admin, 'a2')).error, 'Zalo này đã được thêm ở tài khoản khác.');
+  await call('/api/admin/accounts/a1/connect', { method: 'DELETE', cookie: admin });
+  assert.equal((await send(chat.id, 'x')).status, 409);
 });
 
 test('không đọc được file ngoài thư mục public', async (t) => {

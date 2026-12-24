@@ -2,7 +2,7 @@
 
 ## Chạy
 
-Cần Node.js 20 trở lên. Không phải cài thêm thư viện.
+Cần Node.js 20 trở lên. Cài thư viện một lần bằng `npm ci --ignore-scripts` (`chay.bat` tự làm việc này).
 
 Bấm đúp `chay.bat` (hoặc `npm start`), mở http://localhost:3000. Lần đầu, tạo tài khoản quản trị **ngay trên máy chủ**, sau đó tạo tài khoản Zalo và tài khoản nhân viên trong mục Quản trị. Kiểm thử: `npm test`.
 
@@ -25,25 +25,17 @@ Bấm đúp `chay.bat` (hoặc `npm start`), mở http://localhost:3000. Lần �
 - Khóa nhắn tin: nhân viên chưa vào ca không xem, không gửi và không nhận thông báo tin nhắn. Admin không bị giới hạn.
 - Thống kê tin trong ngày và thời gian phản hồi.
 
-## Kết nối Zalo thật: chưa có
+## Kết nối Zalo bằng mã QR
 
-Web app **chưa nối với Zalo**. Zalo không cung cấp API chính thức cho tài khoản cá nhân, và trang web không thể nhúng ứng dụng Zalo cài trên máy.
+Quản trị → Tài khoản Zalo → Thêm tài khoản → **Kết nối bằng QR**, quét bằng Zalo trên điện thoại rồi xác nhận.
 
-| Cách | Ưu điểm | Rủi ro |
-|---|---|---|
-| Zalo Official Account (OA) | Chính thức, ổn định | Cần doanh nghiệp xác thực, có thể tính phí; khách nhắn vào OA, không vào số cá nhân |
-| Phần mềm phụ điều khiển Zalo PC / Zalo trên điện thoại Android | Giữ số cá nhân, dùng app cài | Dễ hỏng khi Zalo cập nhật, có thể bị khóa tài khoản |
-| Thư viện không chính thức (giả lập Zalo Web) | Làm nhanh | Trái yêu cầu không dùng bản web, dễ bị khóa tài khoản |
+**Rủi ro:** web dùng thư viện không chính thức [zca-js](https://npmjs.com/package/zca-js), giả lập Zalo Web. Zalo có thể khóa hoặc cấm tài khoản, có thể không lấy lại được. Nên thử trước bằng số phụ.
 
-### Cổng cầu nối (đã có sẵn)
-
-Phần mềm kết nối gọi 3 đường dẫn, gửi kèm header `X-Api-Key` (lấy ở Quản trị → Tài khoản Zalo):
-
-- `POST /api/bridge/inbound` với `{ "externalId", "name", "phone", "text", "messageId" }`: báo tin khách gửi đến.
-- `GET /api/bridge/outbox`: lấy tin nhân viên đang chờ gửi.
-- `POST /api/bridge/ack` với `{ "id", "ok": true }`: xác nhận đã gửi.
-
-Hiện chỉ hỗ trợ tin chữ.
+- Đừng mở Zalo Web cho tài khoản đã kết nối, phiên trên ZaloHub sẽ bị ngắt. Ứng dụng trên điện thoại vẫn dùng bình thường.
+- Chỉ hỗ trợ tin chữ giữa hai người. Ảnh, tệp, sticker hiện thành dòng nhắc. Không có tin nhóm.
+- Mọi tin 1-1 đến tài khoản đó (kể cả bạn bè, người thân) đều hiện cho nhân viên được phân công. Nên dùng số riêng cho bán hàng.
+- Tin đến trong lúc máy chủ tắt hoặc mất kết nối không được tải bù.
+- Phiên đăng nhập lưu ở `data/zalo/`. Ai có các file này dùng được tài khoản Zalo của bạn, đừng chia sẻ.
 
 ## Cho nhiều máy trong công ty dùng chung
 

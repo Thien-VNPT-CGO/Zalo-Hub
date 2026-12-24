@@ -137,13 +137,64 @@ const Admin = (() => {
     }));
   }
 
+  /** Hộp thoại hiện mã QR và theo dõi tiến trình đăng nhập. */
+  async function scan(account) {
+    const modal = $('#modal');
+    const path = `/api/admin/accounts/${account.id}/connect`;
+    modal.innerHTML = `<div class="card center"><h2>Kết nối ${esc(account.name)}</h2>
+      <p class="muted">Mở Zalo trên điện thoại → biểu tượng quét QR → quét mã bên dưới → xác nhận đăng nhập.</p>
+      <div id="qr-box"></div>
+      <div class="actions"><button type="button" class="btn ghost" data-close>Đóng</button><button type="button" class="btn primary" id="qr-again" hidden>Lấy mã mới</button></div></div>`;
+    let timer = null;
+    let finished = false;
+    const box = $('#qr-box', modal);
+    const show = (s) => {
+      const view = {
+        qr: () => `<img class="qr" alt="Mã QR đăng nhập Zalo" src="${esc(s.qr)}">`,
+        scanned: () => `<p>✅ Đã quét${s.name ? ` bởi <b>${esc(s.name)}</b>` : ''}. Hãy bấm xác nhận trên điện thoại.</p>`,
+        connected: () => '<p>🎉 Đã kết nối thành công.</p>',
+        error: () => `<p class="error">${esc(s.error)}</p>`,
+      }[s.state];
+      const html = view ? view() : '<p class="muted">Đang lấy mã…</p>';
+      if (box.innerHTML !== html) box.innerHTML = html;
+      $('#qr-again', modal).hidden = s.state !== 'error';
+      finished = s.state === 'connected';
+    };
+    const poll = async () => {
+      try { show(await api(path)); } catch (e) { show({ state: 'error', error: e.message }); }
+      if (modal.open && !finished) timer = setTimeout(poll, 1500);
+    };
+    const start = async () => {
+      clearTimeout(timer);
+      try { show(await api(path, 'POST', {})); } catch (e) { return show({ state: 'error', error: e.message }); }
+      timer = setTimeout(poll, 800);
+    };
+    $('[data-close]', modal).onclick = () => modal.close();
+    $('#qr-again', modal).onclick = start;
+    modal.onclose = () => {
+      modal.onclose = null;
+      clearTimeout(timer);
+      // Đóng khi chưa xong thì hủy lượt quét.
+      (finished ? Promise.resolve() : api(path, 'DELETE')).then(() => render(root)).catch(oops);
+    };
+    modal.showModal();
+    await start();
+  }
+
   function accounts(el) {
     el.innerHTML = `<div class="head"><h2>Tài khoản Zalo</h2><button class="btn primary" id="add">＋ Thêm tài khoản</button></div>
       <div class="grid">${data.accounts.map((a) => `<div class="card account" style="--c:${esc(a.color)}">
         ${avatar(a.name, a.color, 'lg')}<h3>${esc(a.name)}</h3><p class="muted">${esc(a.phone)}</p>
         <span class="tag" style="--c:${a.connected ? '#10b981' : '#ef4444'}">${a.connected ? 'Đang kết nối' : 'Chưa kết nối'}</span>
-        <label>Khóa kết nối (giữ bí mật)<input readonly type="password" value="${esc(a.apiKey)}" onfocus="this.type='text';this.select()" onblur="this.type='password'"></label>
-        <button class="btn ghost danger" data-del="${a.id}">Xóa</button></div>`).join('')}</div>`;
+        ${a.error ? `<p class="error">${esc(a.error)}</p>` : ''}
+        <div>${a.connected
+          ? `<button class="btn ghost" data-off="${a.id}">Ngắt kết nối</button>`
+          : `<button class="btn primary" data-qr="${a.id}">📷 Kết nối bằng QR</button>`}
+        <button class="btn ghost danger" data-del="${a.id}">Xóa</button></div></div>`).join('') || '<p class="muted">Chưa có tài khoản. Bấm Thêm tài khoản rồi quét mã QR.</p>'}</div>`;
+    $$('[data-qr]', el).forEach((b) => (b.onclick = () => scan(data.accounts.find((x) => x.id === b.dataset.qr))));
+    $$('[data-off]', el).forEach((b) => (b.onclick = () => {
+      if (confirm('Ngắt kết nối? Muốn dùng lại phải quét mã QR mới.')) act(`/api/admin/accounts/${b.dataset.off}/connect`, 'DELETE');
+    }));
     $('#add', el).onclick = () => form('Thêm tài khoản Zalo', `
       <label>Tên hiển thị<input name="name" required maxlength="60" placeholder="Zalo Bán hàng 1"></label>
       <label>Số điện thoại<input name="phone" maxlength="20"></label>

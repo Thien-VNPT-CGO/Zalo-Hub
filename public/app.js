@@ -112,6 +112,14 @@ function connect() {
     if (m) { m.status = status; renderMessages(); }
   });
   events.addEventListener('refresh', () => refresh());
+  events.addEventListener('zalo', (e) => {
+    const { accountId, connected } = JSON.parse(e.data);
+    const account = state.data?.accounts.find((a) => a.id === accountId);
+    if (!account) return;
+    account.connected = connected;
+    const conv = state.data.conversations.find((c) => c.id === state.activeId);
+    if (conv?.accountId === accountId && $('.offline')) $('.offline').hidden = connected;
+  });
   events.addEventListener('attendance', (e) => {
     if (!state.data) return;
     if (JSON.parse(e.data).userId === state.data.me.id) refresh();
@@ -382,7 +390,7 @@ function renderThread(conv, connected) {
       ${avatar(conv.name, account.color)}
       <div><b>${esc(conv.name)}</b><small>${esc(conv.phone)} · nhắn đến <span style="color:${esc(account.color)}">${esc(account.name)}</span></small></div>
     </header>
-    ${connected ? '' : '<div class="offline">⚠️ Tài khoản Zalo này chưa kết nối. Tin bạn gửi sẽ nằm chờ, khách CHƯA nhận được.</div>'}
+    <div class="offline" ${connected ? 'hidden' : ''}>⚠️ Tài khoản Zalo này chưa kết nối, chưa gửi được tin.</div>
     <div class="messages" id="messages"></div>
     <footer class="composer">
       <div class="quick">${quickReplies.map((t, i) => `<button type="button" data-q="${i}" title="${esc(t)}">⚡ ${esc(t)}</button>`).join('')}</div>
@@ -434,14 +442,14 @@ function renderMessages() {
   const el = $('#messages');
   if (!el) return;
   const shown = new Set($$('.msg', el).map((m) => m.dataset.id));
-  const label = { queued: '🕓 đang chờ gửi', sent: '✓ đã gửi', failed: '⚠️ gửi lỗi' };
+  const label = { sending: '🕓 đang gửi', sent: '✓ đã gửi', failed: '⚠️ gửi lỗi' };
   let day = '';
   el.innerHTML = state.messages.map((m) => {
     const d = new Date(m.at).toLocaleDateString('vi-VN');
     const divider = d === day ? '' : `<div class="day">${(day = d)}</div>`;
     const sender = state.data.users.find((u) => u.id === m.userId);
     return `${divider}<div class="msg ${m.dir} ${shown.size && !shown.has(m.id) ? 'new' : ''}" data-id="${m.id}">
-      <p>${esc(m.text)}</p><small>${clock(m.at)}${m.dir === 'out' ? ` · ${esc(sender?.name)} · ${label[m.status]}` : ''}</small></div>`;
+      <p>${esc(m.text)}</p><small>${clock(m.at)}${m.dir === 'out' ? ` · ${esc(sender?.name || 'Từ điện thoại')} · ${label[m.status]}` : ''}</small></div>`;
   }).join('');
   el.scrollTop = el.scrollHeight;
 }
