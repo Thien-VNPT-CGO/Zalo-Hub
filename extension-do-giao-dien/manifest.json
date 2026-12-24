@@ -1,0 +1,11 @@
+{
+  "manifest_version": 3,
+  "name": "ZaloHub - Dò giao diện",
+  "version": "1.1.0",
+  "description": "Ghi lại khung trang Zalo Web (đã che hết chữ) để viết tiện ích kết nối. Chỉ gửi tới chính máy này.",
+  "background": { "service_worker": "background.js" },
+  "host_permissions": ["http://127.0.0.1:3999/*"],
+  "content_scripts": [
+    { "matches": ["https://chat.zalo.me/*"], "js": ["probe.js"], "run_at": "document_idle" }
+  ]
+}

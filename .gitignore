@@ -9,3 +9,6 @@ data/
 node_modules/
 *.log
 .claude/settings.local.json
+
+# Khung trang dò từ Zalo Web
+zalo-khung-trang.txt
